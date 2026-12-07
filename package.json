@@ -35,6 +35,7 @@
   },
   "dependencies": {
     "@alpha-solutions/medusa-image-alt": "^1.1.0",
+    "medusa-ai-traffic": "^0.1.0",
     "@medusajs/admin-sdk": "2.18.0",
     "@medusajs/cli": "2.18.0",
     "@medusajs/framework": "2.18.0",
