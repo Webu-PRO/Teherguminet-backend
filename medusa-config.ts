@@ -420,6 +420,13 @@ module.exports = defineConfig({
       resolve: "@alpha-solutions/medusa-image-alt",
       options: {},
     },
+    {
+      // Counts shoppers sent by AI assistants (ChatGPT, Perplexity, Claude,
+      // Gemini, Copilot…), links them to carts and orders, and shows the
+      // result in the admin "AI traffic" page. No cookies, no IPs.
+      resolve: "medusa-ai-traffic",
+      options: {},
+    },
     // Storefront search index. Only registered when configured: the plugin
     // throws on boot without host/apiKey. See src/lib/meilisearch-products.ts.
     ...(process.env.MEILISEARCH_HOST?.trim() &&

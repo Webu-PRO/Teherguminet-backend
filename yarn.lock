@@ -10585,6 +10585,11 @@ media-typer@0.3.0:
   resolved "https://registry.npmjs.org/media-typer/-/media-typer-0.3.0.tgz"
   integrity sha512-dq+qelQ9akHpcOl/gUVRTxVIOkAJ1wR3QAvb4RsVjS8oVoFjDGTc679wJYmUmknUF5HwMLOgb5O+a3KxfWapPQ==
 
+medusa-ai-traffic@^0.1.0:
+  version "0.1.0"
+  resolved "https://registry.yarnpkg.com/medusa-ai-traffic/-/medusa-ai-traffic-0.1.0.tgz#0710f36db8b6711d94aae46b5461b38f07aa0d3f"
+  integrity sha512-hwDzoMgEuCRlFlhEpTGuJ0Fr6nQ5pCf2UdvuBBwV2Dzt3EsWiS/kVIK9Qioq7urE/fghpurTMzoT3RQtlcBltA==
+
 medusa-core-utils@^1.2.3:
   version "1.2.3"
   resolved "https://registry.yarnpkg.com/medusa-core-utils/-/medusa-core-utils-1.2.3.tgz#d6f327c771868122721c470d2f5be3551bdf6f6e"
