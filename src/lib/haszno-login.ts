@@ -27,7 +27,7 @@ export const SITE = "teherguminet"
 const PANEL: string = ""
 const COOKIE_PATH = "/haszno-login"
 export const FLOW_COOKIE = `${SITE}_haszno_flow`
-/** Somebody removed from the Haszno team keeps access for at most this long. */
+/** A sign-in ends after this long at most; a removal in Haszno ends it within minutes (stillAllowed). */
 export const SESSION_MS = 8 * 60 * 60 * 1000
 
 const VALUE = /^[A-Za-z0-9_-]{43}$/
@@ -35,7 +35,7 @@ const VALUE = /^[A-Za-z0-9_-]{43}$/
 export type HasznoMember = { id: number; email: string; name: string }
 
 /** What Medusa keeps in `session.auth_context`, plus the end of this sign-in. */
-type AuthContext = { actor_id: string; haszno_until?: unknown }
+type AuthContext = { actor_id: string; haszno_until?: unknown; haszno_id?: unknown }
 type Session = {
   auth_context?: AuthContext
   regenerate(done: (error?: unknown) => void): void
@@ -210,7 +210,7 @@ export async function adminFor(container: MedusaContainer, member: HasznoMember)
  * end time lives inside the auth context, so a later password sign-in (which
  * replaces the context) is not cut short by it.
  */
-export async function signIn(req: MedusaRequest, userId: string) {
+export async function signIn(req: MedusaRequest, userId: string, hasznoId: number) {
   const before = sessionOf(req)
   if (!before) {
     throw new Error("No session")
@@ -223,13 +223,70 @@ export async function signIn(req: MedusaRequest, userId: string) {
     app_metadata: { user_id: userId },
     user_metadata: {},
     haszno_until: Date.now() + SESSION_MS,
+    haszno_id: hasznoId,
   } as AuthContext
+}
+
+/** How long an answer of Haszno counts, and how long a session outlives a silent Haszno. */
+const CHECK_MS = 2 * 60 * 1000
+const GRACE_MS = 15 * 60 * 1000
+const RETRY_MS = 20 * 1000
+
+type Check = { allowed: boolean; confirmedAt: number; askAgainAt: number; asking?: Promise<void> }
+const checks = new Map<number, Check>()
+
+async function askHaszno(config: { secret: string; origin: string }, id: number, check: Check) {
+  try {
+    const res = await fetch(`${config.origin}/api/auth/store-login/${SITE}/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.secret}` },
+      body: JSON.stringify({ id }),
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000),
+    })
+    const answer = res.ok ? ((await res.json()) as { allowed?: unknown } | null) : null
+    if (typeof answer?.allowed === "boolean") {
+      check.allowed = answer.allowed
+      check.confirmedAt = Date.now()
+      check.askAgainAt = Date.now() + CHECK_MS
+      return
+    }
+  } catch {
+    // No answer: the last one counts for a while, see stillAllowed.
+  }
+  check.askAgainAt = Date.now() + RETRY_MS
+}
+
+/**
+ * May this Haszno member still be here? Somebody removed there is out within
+ * CHECK_MS. While Haszno gives no answer, its last yes (at first the sign-in
+ * itself) counts for GRACE_MS, then the session ends.
+ */
+export async function stillAllowed(
+  config: { secret: string; origin: string },
+  id: number,
+  signedInAt: number
+): Promise<boolean> {
+  let check = checks.get(id)
+  if (!check || signedInAt > check.confirmedAt) {
+    // A sign-in is an answer of Haszno too, newer than what is remembered.
+    check = { allowed: true, confirmedAt: signedInAt, askAgainAt: signedInAt + CHECK_MS }
+    checks.set(id, check)
+  }
+  if (Date.now() >= check.askAgainAt) {
+    const current = check
+    current.asking ??= askHaszno(config, id, current).finally(() => {
+      current.asking = undefined
+    })
+    await current.asking
+  }
+  return check.allowed && Date.now() - check.confirmedAt < GRACE_MS
 }
 
 /**
  * Middleware of /admin/* and /auth/*: a Haszno session ends at its end time,
- * however active it is, and at once when its admin is deleted or the feature is
- * switched off.
+ * however active it is, within minutes when Haszno no longer allows the person,
+ * and at once when its admin is deleted or the feature is switched off.
  */
 export async function endHasznoSession(
   req: MedusaRequest,
@@ -242,7 +299,14 @@ export async function endHasznoSession(
     return next()
   }
   try {
-    if (hasznoLogin() && Date.now() < Number(context.haszno_until)) {
+    const config = hasznoLogin()
+    const until = Number(context.haszno_until)
+    if (
+      config &&
+      Date.now() < until &&
+      typeof context.haszno_id === "number" &&
+      (await stillAllowed(config, context.haszno_id, until - SESSION_MS))
+    ) {
       const users = req.scope.resolve<IUserModuleService>(Modules.USER)
       const [user] = await users.listUsers({ id: context.actor_id })
       if (user) {

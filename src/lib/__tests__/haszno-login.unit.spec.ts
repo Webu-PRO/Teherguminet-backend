@@ -11,6 +11,7 @@ import {
   SESSION_MS,
   signIn,
   startFlow,
+  stillAllowed,
   verifierFor,
   wantsApp,
 } from "../haszno-login"
@@ -137,13 +138,14 @@ describe("haszno-login", () => {
     const planted = req.session
     req.scope = container
     jest.spyOn(Date, "now").mockReturnValue(1_000)
-    await signIn(req, "user_1")
+    await signIn(req, "user_1", 7)
     expect(req.session).not.toBe(planted)
     expect(req.session.auth_context).toMatchObject({
       actor_id: "user_1",
       actor_type: "user",
       auth_identity_id: "",
       haszno_until: 1_000 + SESSION_MS,
+      haszno_id: 7,
     })
 
     const next = jest.fn()
@@ -159,8 +161,30 @@ describe("haszno-login", () => {
     expect(next).toHaveBeenCalledTimes(1)
   })
 
+  it("ends within minutes once Haszno says no, and survives a short outage only", async () => {
+    let now = 1_000_000
+    let answer: () => Promise<any> = async () => ({ ok: true, json: async () => ({ allowed: true }) })
+    jest.spyOn(Date, "now").mockImplementation(() => now)
+    const ask = jest.spyOn(global, "fetch").mockImplementation((() => answer()) as any)
+    const at = (minutes: number, id = 501) => {
+      now = 1_000_000 + minutes * 60_000
+      return stillAllowed(config, id, 1_000_000)
+    }
+    expect(await at(1)).toBe(true)
+    expect(ask).not.toHaveBeenCalled()
+    expect(await Promise.all([at(3), at(3)])).toEqual([true, true])
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(String(ask.mock.calls[0][0])).toBe("https://haszno.test/api/auth/store-login/teherguminet/check")
+    answer = async () => ({ ok: true, json: async () => ({ allowed: false }) })
+    expect(await at(6)).toBe(false)
+
+    answer = async () => Promise.reject(new Error("down"))
+    expect(await at(10, 502)).toBe(true)
+    expect(await at(16, 502)).toBe(false)
+  })
+
   it("ends the session of a deleted admin", async () => {
-    const req = session({ actor_id: "gone", haszno_until: Date.now() + 60_000 })
+    const req = session({ actor_id: "gone", haszno_until: Date.now() + SESSION_MS, haszno_id: 7 })
     req.scope = store().container
     req.auth_context = req.session.auth_context
     const res = response()

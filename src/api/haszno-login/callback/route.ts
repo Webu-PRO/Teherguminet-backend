@@ -46,7 +46,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     if (!userId) {
       return backToLogin(req, res, "denied", toApp)
     }
-    await signIn(req, userId)
+    await signIn(req, userId, member.id)
     res.setHeader("Cache-Control", "no-store")
     res.redirect(303, landingPage(req.scope, toApp))
   } catch (error) {
