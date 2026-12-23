@@ -232,7 +232,14 @@ const CHECK_MS = 2 * 60 * 1000
 const GRACE_MS = 15 * 60 * 1000
 const RETRY_MS = 20 * 1000
 
-type Check = { allowed: boolean; confirmedAt: number; askAgainAt: number; asking?: Promise<void> }
+type Check = {
+  allowed: boolean
+  confirmedAt: number
+  askAgainAt: number
+  /** The first of the unanswered questions since the last answer. */
+  silentSince?: number
+  asking?: Promise<void>
+}
 const checks = new Map<number, Check>()
 
 async function askHaszno(config: { secret: string; origin: string }, id: number, check: Check) {
@@ -248,19 +255,22 @@ async function askHaszno(config: { secret: string; origin: string }, id: number,
     if (typeof answer?.allowed === "boolean") {
       check.allowed = answer.allowed
       check.confirmedAt = Date.now()
+      check.silentSince = undefined
       check.askAgainAt = Date.now() + CHECK_MS
       return
     }
   } catch {
     // No answer: the last one counts for a while, see stillAllowed.
   }
+  check.silentSince ??= Date.now()
   check.askAgainAt = Date.now() + RETRY_MS
 }
 
 /**
  * May this Haszno member still be here? Somebody removed there is out within
  * CHECK_MS. While Haszno gives no answer, its last yes (at first the sign-in
- * itself) counts for GRACE_MS, then the session ends.
+ * itself) counts for GRACE_MS more, then the session ends. One failed question
+ * after a long break signs nobody out.
  */
 export async function stillAllowed(
   config: { secret: string; origin: string },
@@ -280,7 +290,7 @@ export async function stillAllowed(
     })
     await current.asking
   }
-  return check.allowed && Date.now() - check.confirmedAt < GRACE_MS
+  return check.allowed && (check.silentSince === undefined || Date.now() - check.silentSince < GRACE_MS)
 }
 
 /**

@@ -179,8 +179,9 @@ describe("haszno-login", () => {
     expect(await at(6)).toBe(false)
 
     answer = async () => Promise.reject(new Error("down"))
-    expect(await at(10, 502)).toBe(true)
-    expect(await at(16, 502)).toBe(false)
+    expect(await at(60, 502)).toBe(true)
+    expect(await at(74, 502)).toBe(true)
+    expect(await at(76, 502)).toBe(false)
   })
 
   it("ends the session of a deleted admin", async () => {
