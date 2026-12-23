@@ -1,63 +1,43 @@
 import { createHash } from "crypto"
 import {
   adminFor,
+  backToLogin,
   endHasznoSession,
   hasznoLogin,
+  landingPage,
+  protectHasznoLink,
   redeemCode,
   refuseHasznoRenewal,
   SESSION_MS,
   signIn,
   startFlow,
-  unlinkDeletedAdmin,
   verifierFor,
+  wantsApp,
 } from "../haszno-login"
 
 const SECRET = "s".repeat(40)
 const config = { secret: SECRET, origin: "https://haszno.test" }
 const member = { id: 7, email: "a@b.hu", name: "Teszt Éva" }
 
-/** The parts of the user and auth modules the sign-in uses. */
+/** The part of the user module the sign-in uses. */
 function store() {
   const users: any[] = []
-  const identities: any[] = []
-  const services: Record<string, unknown> = {
-    auth: {
-      listAuthIdentities: async (f: any) =>
-        identities.filter((i) =>
-          f.app_metadata
-            ? i.app_metadata.user_id === f.app_metadata.user_id
-            : i.entity === f.provider_identities.entity_id
-        ),
-      createAuthIdentities: async (d: any) => {
-        const row = {
-          id: `auth_${identities.length + 1}`,
-          entity: d.provider_identities[0].entity_id,
-          app_metadata: d.app_metadata,
-        }
-        identities.push(row)
-        return row
-      },
-      updateAuthIdentities: async (d: any) => {
-        Object.assign(identities.find((i) => i.id === d.id), d)
-      },
-      deleteAuthIdentities: async (ids: string[]) => {
-        identities.splice(0, identities.length, ...identities.filter((i) => !ids.includes(i.id)))
-      },
+  const service = {
+    listUsers: async (f: any, c?: any) =>
+      users.filter((u) => (!f.id || u.id === f.id) && (c?.withDeleted || !u.deleted_at)),
+    createUsers: async (d: any) => {
+      users.push({ id: `user_${users.length + 1}`, ...d })
+      return users[users.length - 1]
     },
-    user: {
-      listUsers: async (f: any, c?: any) =>
-        users.filter((u) => (!f.id || u.id === f.id) && (c?.withDeleted || !u.deleted_at)),
-      createUsers: async (d: any) => {
-        users.push({ id: `user_${users.length + 1}`, ...d })
-        return users[users.length - 1]
-      },
+    updateUsers: async ({ id, ...d }: any) => {
+      Object.assign(users.find((u) => u.id === id), d)
     },
   }
-  return { users, identities, container: { resolve: (key: string) => services[key] } as any }
+  return { users, container: { resolve: () => service } as any }
 }
 
 function session(context?: Record<string, unknown>) {
-  const req: any = {}
+  const req: any = { headers: {} }
   const make = (auth_context?: Record<string, unknown>) => ({
     auth_context,
     regenerate(done: () => void) {
@@ -114,16 +94,20 @@ describe("haszno-login", () => {
     expect(await redeemCode(config, "c", "v")).toBeNull()
   })
 
-  it("creates once, keeps a deleted admin out and lets a re-added one back", async () => {
+  it("creates once, follows a changed e-mail and keeps a deleted admin out", async () => {
     const { users, container } = store()
-    const first = await adminFor(container, member)
-    expect(first).toEqual({ userId: "user_1", authIdentityId: "auth_1" })
-    expect(users[0]).toMatchObject({ last_name: "Teszt", first_name: "Éva" })
-    expect(await adminFor(container, member)).toEqual(first)
+    expect(await adminFor(container, member)).toBe("user_1")
+    expect(users[0]).toMatchObject({ last_name: "Teszt", first_name: "Éva", metadata: { haszno_id: 7 } })
+    const moved = { ...member, email: "new@b.hu" }
+    expect(await adminFor(container, moved)).toBe("user_1")
     users[0].deleted_at = new Date()
     expect(await adminFor(container, member)).toBeNull()
-    users.push({ id: "user_2", email: "A@b.hu" })
-    expect(await adminFor(container, member)).toEqual({ userId: "user_2", authIdentityId: "auth_1" })
+    expect(await adminFor(container, moved)).toBeNull()
+    expect(users).toHaveLength(1)
+    // The shop added the same person again.
+    users.push({ id: "user_2", email: "A@b.hu", metadata: { role: "orders" } })
+    expect(await adminFor(container, member)).toBe("user_2")
+    expect(users[1].metadata).toEqual({ role: "orders", haszno_id: 7 })
   })
 
   it("never creates a deleted admin on a first Haszno visit", async () => {
@@ -133,14 +117,17 @@ describe("haszno-login", () => {
     expect(users).toHaveLength(1)
   })
 
-  it("removes a deleted admin's identities, but keeps a customer login", async () => {
-    const { identities, container } = store()
-    identities.push(
-      { id: "a", app_metadata: { user_id: "user_1" } },
-      { id: "b", app_metadata: { user_id: "user_1", customer_id: "cus_1" } }
-    )
-    await unlinkDeletedAdmin(container, "user_1")
-    expect(identities).toEqual([{ id: "b", app_metadata: { user_id: null, customer_id: "cus_1" } }])
+  it("lets no admin write the Haszno link", () => {
+    const run = (metadata: Record<string, unknown> | null) => {
+      const req: any = { body: { metadata }, validatedBody: { metadata: metadata && { ...metadata } } }
+      const next = jest.fn()
+      protectHasznoLink(req, response(), next)
+      expect(next).toHaveBeenCalledTimes(1)
+      return [req.body.metadata, req.validatedBody.metadata]
+    }
+    expect(run({ role: "orders", haszno_id: 9 })).toEqual([{ role: "orders" }, { role: "orders" }])
+    expect(run({ haszno_id: "" })).toEqual([{}, {}])
+    expect(run(null)).toEqual([undefined, undefined])
   })
 
   it("signs in on a new session that ends after 8 hours", async () => {
@@ -150,12 +137,12 @@ describe("haszno-login", () => {
     const planted = req.session
     req.scope = container
     jest.spyOn(Date, "now").mockReturnValue(1_000)
-    await signIn(req, { userId: "user_1", authIdentityId: "auth_1" })
+    await signIn(req, "user_1")
     expect(req.session).not.toBe(planted)
     expect(req.session.auth_context).toMatchObject({
       actor_id: "user_1",
       actor_type: "user",
-      auth_identity_id: "auth_1",
+      auth_identity_id: "",
       haszno_until: 1_000 + SESSION_MS,
     })
 
@@ -190,5 +177,29 @@ describe("haszno-login", () => {
     }
     expect(run({ actor_id: "u", haszno_until: 1 })).toEqual({ status: 401, passed: 0 })
     expect(run({ actor_id: "u" })).toEqual({ status: undefined, passed: 1 })
+  })
+
+  it("lets a request with its own bearer token through", () => {
+    const req = session({ actor_id: "u", haszno_until: 1 })
+    req.headers.authorization = "Bearer token"
+    const next = jest.fn()
+    refuseHasznoRenewal(req, response(), next)
+    expect(next).toHaveBeenCalledTimes(1)
+  })
+
+  const returns = (to: unknown) => {
+    const scope = { resolve: () => ({ admin: { path: "/app" } }) } as any
+    const back = (result: "denied" | "") => {
+      const res = { setHeader: jest.fn(), redirect: jest.fn() }
+      backToLogin({ scope } as any, res as any, result, wantsApp(to))
+      return res.redirect.mock.calls[0][1]
+    }
+    return [landingPage(scope, wantsApp(to)), back(""), back("denied")]
+  }
+
+  it("returns to the Medusa admin, whatever is asked for", () => {
+    const app = ["/app", "/app/login", "/app/login?haszno=denied"]
+    expect(returns(undefined)).toEqual(app)
+    expect(returns("https://evil.test")).toEqual(app)
   })
 })

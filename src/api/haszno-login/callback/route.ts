@@ -3,26 +3,29 @@ import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 
 import {
   adminFor,
-  adminPath,
   backToLogin,
   FLOW_COOKIE,
   hasznoLogin,
+  landingPage,
   readCookie,
   redeemCode,
   setFlowCookie,
   signIn,
   verifierFor,
+  wantsApp,
 } from "../../../lib/haszno-login"
 
 /** GET /haszno-login/callback — Haszno sends the browser back here. */
 export async function GET(req: MedusaRequest, res: MedusaResponse) {
+  const cookie = readCookie(req, FLOW_COOKIE)
+  const toApp = wantsApp(cookie.split(".")[2])
   const config = hasznoLogin()
   if (!config) {
-    return backToLogin(req, res, "off")
+    return backToLogin(req, res, "off", toApp)
   }
-  const verifier = verifierFor(readCookie(req, FLOW_COOKIE), req.query.state)
+  const verifier = verifierFor(cookie, req.query.state)
   if (!verifier) {
-    return backToLogin(req, res, "failed")
+    return backToLogin(req, res, "failed", toApp)
   }
   setFlowCookie(res, "", 0)
   if (req.query.error) {
@@ -30,25 +33,26 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     return backToLogin(
       req,
       res,
-      req.query.error === "login_required" ? "" : req.query.error === "access_denied" ? "denied" : "failed"
+      req.query.error === "login_required" ? "" : req.query.error === "access_denied" ? "denied" : "failed",
+      toApp
     )
   }
   try {
     const member = typeof req.query.code === "string" ? await redeemCode(config, req.query.code, verifier) : null
     if (!member) {
-      return backToLogin(req, res, "failed")
+      return backToLogin(req, res, "failed", toApp)
     }
-    const admin = await adminFor(req.scope, member)
-    if (!admin) {
-      return backToLogin(req, res, "denied")
+    const userId = await adminFor(req.scope, member)
+    if (!userId) {
+      return backToLogin(req, res, "denied", toApp)
     }
-    await signIn(req, admin)
+    await signIn(req, userId)
     res.setHeader("Cache-Control", "no-store")
-    res.redirect(303, adminPath(req.scope) || "/")
+    res.redirect(303, landingPage(req.scope, toApp))
   } catch (error) {
     req.scope
       .resolve(ContainerRegistrationKeys.LOGGER)
       .error(`Haszno sign-in failed: ${(error as Error).message}`)
-    return backToLogin(req, res, "failed")
+    return backToLogin(req, res, "failed", toApp)
   }
 }

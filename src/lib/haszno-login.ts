@@ -19,12 +19,12 @@ import type {
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import type {
   ConfigModule,
-  IAuthModuleService,
   IUserModuleService,
 } from "@medusajs/framework/types"
 
 export const SITE = "teherguminet"
-const PROVIDER = "haszno"
+/** The shop's own panel, where a sign-in lands unless it asked for the Medusa admin; "" = none. */
+const PANEL: string = ""
 const COOKIE_PATH = "/haszno-login"
 export const FLOW_COOKIE = `${SITE}_haszno_flow`
 /** Somebody removed from the Haszno team keeps access for at most this long. */
@@ -33,7 +33,6 @@ export const SESSION_MS = 8 * 60 * 60 * 1000
 const VALUE = /^[A-Za-z0-9_-]{43}$/
 
 export type HasznoMember = { id: number; email: string; name: string }
-export type HasznoAdmin = { userId: string; authIdentityId: string }
 
 /** What Medusa keeps in `session.auth_context`, plus the end of this sign-in. */
 type AuthContext = { actor_id: string; haszno_until?: unknown }
@@ -84,14 +83,23 @@ export function adminPath(container: MedusaContainer): string {
   return (config.admin?.path ?? "/app").replace(/\/+$/, "")
 }
 
+/** Only the Medusa admin can be asked for; where there is a panel, every other sign-in ends there. */
+export const wantsApp = (to: unknown) => !PANEL || to === "app"
+
+export function landingPage(container: MedusaContainer, toApp: boolean): string {
+  return toApp ? adminPath(container) || "/" : PANEL
+}
+
 /** Back to the login page; `result` tells it what to show. */
 export function backToLogin(
   req: MedusaRequest,
   res: MedusaResponse,
-  result: "denied" | "failed" | "off" | ""
+  result: "denied" | "failed" | "off" | "",
+  toApp: boolean
 ) {
+  const page = toApp ? `${adminPath(req.scope)}/login` : PANEL
   res.setHeader("Cache-Control", "no-store")
-  res.redirect(303, `${adminPath(req.scope)}/login${result ? `?haszno=${result}` : ""}`)
+  res.redirect(303, `${page}${result ? `?haszno=${result}` : ""}`)
 }
 
 export function startFlow(origin: string, silent: boolean) {
@@ -154,78 +162,65 @@ export async function redeemCode(
 }
 
 /**
- * The admin user behind a Haszno member. The first visit links the admin with
- * the same e-mail, or creates one (without a password, so Haszno stays the only
- * way in). Null when that admin was deleted here: deleting must keep them out,
- * until the shop adds the same e-mail again.
+ * The admin user behind a Haszno member; the link is `metadata.haszno_id` on the
+ * user. The first visit links the admin with the same e-mail, or creates one
+ * (without a password, so Haszno stays the only way in). No second auth identity,
+ * so deleting an admin in Medusa removes their password access by itself. Null
+ * when that admin was deleted here: deleting must keep them out, even after a
+ * changed Haszno e-mail, until the shop adds them again.
  */
-export async function adminFor(
-  container: MedusaContainer,
-  member: HasznoMember
-): Promise<HasznoAdmin | null> {
-  const auth = container.resolve<IAuthModuleService>(Modules.AUTH)
+export async function adminFor(container: MedusaContainer, member: HasznoMember): Promise<string | null> {
   const users = container.resolve<IUserModuleService>(Modules.USER)
-  const entityId = String(member.id)
+  // Soft-deleted rows keep their metadata. There are only a handful of admins.
+  const all = await users.listUsers({}, { take: 1000, withDeleted: true })
+  const isDeleted = (user: object) => Boolean((user as { deleted_at?: unknown }).deleted_at)
+  const isMember = (user: (typeof all)[number]) => user.metadata?.haszno_id === member.id
+  // Admins may be stored with capitals.
+  const hasEmail = (user: (typeof all)[number]) => user.email.toLowerCase() === member.email
+  const live = all.filter((user) => !isDeleted(user))
 
-  const [identity] = await auth.listAuthIdentities({
-    provider_identities: { entity_id: entityId, provider: PROVIDER },
-  } as Parameters<IAuthModuleService["listAuthIdentities"]>[0])
-  const linked = identity?.app_metadata?.user_id
-  if (identity && typeof linked === "string") {
-    const [user] = await users.listUsers({ id: linked })
-    if (user) {
-      return { userId: user.id, authIdentityId: identity.id }
-    }
+  const linked = live.find(isMember)
+  if (linked) {
+    return linked.id
   }
-
-  // Admins may be stored with capitals; there are only a handful of them.
-  const sameEmail = (await users.listUsers({}, { take: 1000, withDeleted: true })).filter(
-    (candidate) => candidate.email.toLowerCase() === member.email
-  )
-  let user = sameEmail.find((candidate) => !(candidate as { deleted_at?: unknown }).deleted_at)
-  if (!user) {
-    if (identity || sameEmail.length) {
-      return null
-    }
-    // Hungarian order in Haszno: family name first. No role: the same full
-    // admin an accepted invite gives.
-    const [lastName = "", ...rest] = member.name.trim().split(/\s+/)
-    user = await users.createUsers({
-      email: member.email,
-      first_name: rest.join(" ") || undefined,
-      last_name: lastName || undefined,
-    })
+  const sameEmail = live.find(hasEmail)
+  if (sameEmail) {
+    await users.updateUsers({ id: sameEmail.id, metadata: { ...sameEmail.metadata, haszno_id: member.id } })
+    return sameEmail.id
   }
-  if (identity) {
-    await auth.updateAuthIdentities({
-      id: identity.id,
-      app_metadata: { ...identity.app_metadata, user_id: user.id },
-    })
-    return { userId: user.id, authIdentityId: identity.id }
+  if (all.some((user) => isDeleted(user) && (isMember(user) || hasEmail(user)))) {
+    return null
   }
-  const created = await auth.createAuthIdentities({
-    provider_identities: [{ provider: PROVIDER, entity_id: entityId }],
-    app_metadata: { user_id: user.id },
+  // Hungarian order in Haszno: family name first. No role: the same full
+  // admin an accepted invite gives.
+  const [lastName = "", ...rest] = member.name.trim().split(/\s+/)
+  const created = await users.createUsers({
+    email: member.email,
+    first_name: rest.join(" ") || undefined,
+    last_name: lastName || undefined,
+    metadata: { haszno_id: member.id },
   })
-  return { userId: user.id, authIdentityId: created.id }
+  return created.id
 }
 
 /**
- * A new session holding what Medusa's POST /auth/session would put there. The
+ * A new session holding what Medusa's POST /auth/session would put there, with
+ * no auth identity behind it (the empty id matches none, as for an API key, so
+ * no token and no MFA factor can be made from this session). The
  * end time lives inside the auth context, so a later password sign-in (which
  * replaces the context) is not cut short by it.
  */
-export async function signIn(req: MedusaRequest, admin: HasznoAdmin) {
+export async function signIn(req: MedusaRequest, userId: string) {
   const before = sessionOf(req)
   if (!before) {
     throw new Error("No session")
   }
   await regenerate(before)
   sessionOf(req)!.auth_context = {
-    actor_id: admin.userId,
+    actor_id: userId,
     actor_type: "user",
-    auth_identity_id: admin.authIdentityId,
-    app_metadata: { user_id: admin.userId },
+    auth_identity_id: "",
+    app_metadata: { user_id: userId },
     user_metadata: {},
     haszno_until: Date.now() + SESSION_MS,
   } as AuthContext
@@ -268,41 +263,39 @@ export async function endHasznoSession(
 
 /**
  * Middleware of the routes that would trade a session for a token (token
- * refresh, MFA): the token would outlive the Haszno sign-in.
+ * refresh, MFA): the token would outlive the Haszno sign-in. A request with its
+ * own bearer token goes on: even where Medusa reads the session first, there is
+ * no auth identity behind it to make a token from.
  */
 export function refuseHasznoRenewal(
   req: MedusaRequest,
   res: MedusaResponse,
   next: MedusaNextFunction
 ) {
-  if (sessionOf(req)?.auth_context?.haszno_until !== undefined) {
+  const bearer = /^bearer\s+\S/i.test(req.headers.authorization ?? "")
+  if (!bearer && sessionOf(req)?.auth_context?.haszno_until !== undefined) {
     return res.status(401).json({ message: "Lépjen be újra a Haszno-fiókjával." })
   }
   next()
 }
 
 /**
- * Medusa unlinks only one sign-in method of a deleted admin. With a password
- * and a Haszno identity the other one would still open the admin. An identity
- * that is also a customer login stays, without the admin; the rest are removed,
- * so the shop can invite the same person again.
+ * Middleware of POST /admin/users/:id: only the sign-in writes metadata.haszno_id.
+ * An admin who could set it would send a Haszno account into another user, or
+ * remove the mark that keeps a deleted admin out. Medusa merges metadata, so
+ * leaving the key out keeps the stored value.
  */
-export async function unlinkDeletedAdmin(container: MedusaContainer, userId: string) {
-  const auth = container.resolve<IAuthModuleService>(Modules.AUTH)
-  const identities = await auth.listAuthIdentities({
-    app_metadata: { user_id: userId },
-  } as Parameters<IAuthModuleService["listAuthIdentities"]>[0])
-  for (const identity of identities) {
-    const shared = Object.entries(identity.app_metadata ?? {}).some(
-      ([key, value]) => key !== "user_id" && value !== null
-    )
-    if (shared) {
-      await auth.updateAuthIdentities({
-        id: identity.id,
-        app_metadata: { ...identity.app_metadata, user_id: null },
-      })
-    } else {
-      await auth.deleteAuthIdentities([identity.id])
+export function protectHasznoLink(req: MedusaRequest, _res: MedusaResponse, next: MedusaNextFunction) {
+  for (const body of [req.body, (req as { validatedBody?: unknown }).validatedBody]) {
+    if (body && typeof body === "object" && "metadata" in body) {
+      const { metadata } = body as { metadata?: unknown }
+      if (metadata && typeof metadata === "object") {
+        delete (metadata as Record<string, unknown>).haszno_id
+      } else {
+        // null would clear everything, the link with it.
+        delete (body as { metadata?: unknown }).metadata
+      }
     }
   }
+  next()
 }
