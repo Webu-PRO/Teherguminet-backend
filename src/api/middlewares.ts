@@ -8,6 +8,7 @@ import { adminFeedStatusMiddlewares } from "./admin/feed-status/middlewares";
 import { adminSeoSettingsMiddlewares } from "./admin/seo-settings/middlewares";
 import { adminProductLocalizationMiddlewares } from "./admin/products/localization/middlewares";
 import { stripSupplierCostMiddleware } from "./store/strip-supplier-cost-middleware";
+import { endHasznoSession, refuseHasznoRenewal } from "../lib/haszno-login";
 
 const productFeedQuerySchema = z
   .object({
@@ -26,6 +27,12 @@ const productFeedQuerySchema = z
 
 export default defineMiddlewares({
   routes: [
+    // "Belépés Haszno-fiókkal" (src/lib/haszno-login.ts): end an expired Haszno
+    // session first, and never trade one for a token.
+    { matcher: "/admin/*", middlewares: [endHasznoSession] },
+    { matcher: "/auth/*", middlewares: [endHasznoSession] },
+    { matcher: "/auth/token/refresh", middlewares: [refuseHasznoRenewal] },
+    { matcher: "/auth/mfa/*", middlewares: [refuseHasznoRenewal] },
     {
       // never leak supplier purchase data (Tomket cost, shipping fee, internal id) in Store API responses
       matcher: "/store/*",
