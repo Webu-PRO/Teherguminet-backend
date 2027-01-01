@@ -26,8 +26,10 @@ import {
   calculateTomketPrices,
   mapTomketRowsToDrafts,
   parseTomketSku,
+  TOMKET_SKU_PREFIX,
   type TomketProductDraft,
 } from "./tomket-catalog"
+import { findTomketSoldOut, type TomketShelfItem } from "./tomket-sold-out"
 
 export type TomketImportOptions = {
   /** Resolve and map the feed, report what would change, write nothing. */
@@ -699,6 +701,77 @@ export const runTomketImport = async (
   return finish({ created, updated, unchangedSkipped: 0, failed })
 }
 
+/** Every imported tyre with its current stock at the location. */
+const readTomketShelf = async (
+  container: MedusaContainer,
+  stockLocationId: string
+): Promise<TomketShelfItem[]> => {
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const { data: variants } = await query.graph({
+    entity: "product_variant",
+    fields: ["sku", "inventory_items.inventory_item_id"],
+    filters: { sku: { $like: `${TOMKET_SKU_PREFIX}%` } },
+  })
+  const idByItem = new Map(
+    (variants ?? []).flatMap((variant) => {
+      const internalId = parseTomketSku(variant.sku)
+      const itemId = (variant.inventory_items ?? [])[0]?.inventory_item_id
+      return internalId && itemId ? ([[itemId, internalId]] as const) : []
+    })
+  )
+  const { data: levels } = await query.graph({
+    entity: "inventory_level",
+    fields: ["inventory_item_id", "stocked_quantity"],
+    filters: {
+      inventory_item_id: Array.from(idByItem.keys()),
+      location_id: stockLocationId,
+    },
+  })
+  return (levels ?? []).map((level) => ({
+    internalId: idByItem.get(level.inventory_item_id)!,
+    inventoryItemId: level.inventory_item_id,
+    stocked: Number(level.stocked_quantity ?? 0),
+  }))
+}
+
+/**
+ * The production date (DOT) of a tyre changes with every new batch, and only
+ * the full file has it. Shoppers see it on the product page, so keep it
+ * current. Writes only what changed; creates nothing.
+ */
+export const runTomketDotSync = async (container: MedusaContainer) => {
+  const { config, missing } = resolveTomketConfig()
+  if (!config) {
+    throw new TomketImportConfigError(missing)
+  }
+  const feed = await fetchTomketFullFeed(config, resolveTomketCountry())
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const { data: variants } = await query.graph({
+    entity: "product_variant",
+    fields: ["id", "sku", "metadata"],
+    filters: { sku: feed.rows.map((row) => `${TOMKET_SKU_PREFIX}${row.internalId}`) },
+  })
+  const dotBySku = new Map(
+    feed.rows.map((row) => [
+      `${TOMKET_SKU_PREFIX}${row.internalId}`,
+      row.dot ?? null,
+    ])
+  )
+  const updates = (variants ?? []).flatMap((variant) => {
+    const dot = dotBySku.get(variant.sku ?? "") ?? null
+    const metadata = (variant.metadata ?? {}) as Record<string, unknown>
+    return (metadata.tomket_dot ?? null) === dot
+      ? []
+      : [{ id: variant.id, metadata: { ...metadata, tomket_dot: dot } }]
+  })
+  for (const batch of CHUNK(updates, 50)) {
+    await updateProductVariantsWorkflow(container).run({
+      input: { product_variants: batch },
+    })
+  }
+  return { checked: (variants ?? []).length, updated: updates.length }
+}
+
 /**
  * Section 4.2 — the ten-minute stock and price file. Only touches variants we
  * already imported; it never creates products.
@@ -797,16 +870,25 @@ export const runTomketStockSync = async (
     }
   }
 
-  // Section 4.2: the stock file lists only items in stock, so anything we
-  // imported that is missing from it has run out at the supplier.
-  for (const [internalId, variant] of byInternalId.entries()) {
-    if (inFeed.has(internalId)) {
-      continue
-    }
-    const itemId = (variant.inventory_items ?? [])[0]?.inventory_item_id
-    if (itemId) {
-      stockEntries.push({ inventoryItemId: itemId, stock: 0 })
-    }
+  // The variants above were looked up by the list, so the ones that dropped
+  // off it have to be read separately.
+  const { soldOut, suspicious } = findTomketSoldOut(
+    context.stockLocationId
+      ? await readTomketShelf(container, context.stockLocationId)
+      : [],
+    new Set(feed.rows.map((row) => row.internalId))
+  )
+  if (suspicious) {
+    report(
+      `Figyelem: ${soldOut.length} készleten lévő gumi hiányzik a listából, ez túl sok. A készletük nem változott.`
+    )
+  } else {
+    stockEntries.push(
+      ...soldOut.map((item) => ({
+        inventoryItemId: item.inventoryItemId,
+        stock: 0,
+      }))
+    )
   }
 
   for (const batch of CHUNK(priceUpdates, 50)) {
