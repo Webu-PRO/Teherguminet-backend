@@ -1,3 +1,4 @@
+import { parseTomketStockFeed } from "../tomket-feed"
 import { findTomketSoldOut } from "../tomket-sold-out"
 
 const item = (internalId: string, stocked = 1) => ({
@@ -27,5 +28,13 @@ describe("findTomketSoldOut", () => {
       soldOut: [],
       suspicious: false,
     })
+  })
+})
+
+describe("parseTomketStockFeed listedIds", () => {
+  it("keeps a listed tyre whose price cannot be read", () => {
+    const feed = parseTomketStockFeed("11;20.5;4;0\n12;n/a;3;0\n")
+    expect(feed.rows.map((row) => row.internalId)).toEqual(["11"])
+    expect(Array.from(feed.listedIds)).toEqual(["11", "12"])
   })
 })

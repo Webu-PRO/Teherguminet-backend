@@ -876,7 +876,7 @@ export const runTomketStockSync = async (
     context.stockLocationId
       ? await readTomketShelf(container, context.stockLocationId)
       : [],
-    new Set(feed.rows.map((row) => row.internalId))
+    feed.listedIds
   )
   if (suspicious) {
     report(
