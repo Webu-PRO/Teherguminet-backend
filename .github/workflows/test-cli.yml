@@ -41,3 +41,6 @@ jobs:
 
       - name: Build
         run: yarn build
+
+      - name: Unit tests of the supplier sync
+        run: yarn test:unit tomket

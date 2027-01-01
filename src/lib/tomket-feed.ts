@@ -209,8 +209,11 @@ export const parseTomketFullFeed = (
 
 export const parseTomketStockFeed = (
   text: string
-): TomketParseResult<TomketStockRow> => {
+): TomketParseResult<TomketStockRow> & { listedIds: Set<string> } => {
   const rows: TomketStockRow[] = []
+  // A row with an unreadable price is skipped, but the tyre is still listed:
+  // it must not count as sold out.
+  const listedIds = new Set<string>()
   const skipped: TomketParseResult<TomketStockRow>["skipped"] = []
   let skippedCount = 0
 
@@ -218,8 +221,12 @@ export const parseTomketStockFeed = (
     const [id, price, stock, shipping] = raw.split(";")
     const internalId = trim(id)
     const priceEurNet = parseNumber(price)
+    const hasId = /^\d{1,7}$/.test(internalId)
+    if (hasId) {
+      listedIds.add(internalId)
+    }
 
-    if (!/^\d{1,7}$/.test(internalId) || priceEurNet === undefined) {
+    if (!hasId || priceEurNet === undefined) {
       skippedCount += 1
       if (skipped.length < MAX_REPORTED_SKIPS) {
         skipped.push({
@@ -239,7 +246,7 @@ export const parseTomketStockFeed = (
     })
   })
 
-  return { rows, skipped, skippedCount }
+  return { rows, skipped, skippedCount, listedIds }
 }
 
 const normalizeBaseUrl = (baseUrl: string) => baseUrl.replace(/\/$/, "")
